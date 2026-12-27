@@ -1,0 +1,19 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# AWS / Secrets (NEVER commit credentials)
+.env
+*.pem
+*.key
+credentials
+aws_credentials*

@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PPE Safety Monitoring Dashboard</title>
+  <style>
+    :root { --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b; --primary: #2563eb; --danger: #dc2626; --ok: #16a34a; --warn: #d97706; }
+    * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 28px; }
+    .container { max-width: 980px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: 24px; }
+    .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button { border: 1px solid #cbd5e1; background: #fff; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; color: #334155; }
+    button.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .endpoint-bar { background: #1e293b; color: #e2e8f0; padding: 10px 14px; border-radius: 8px; font-family: monospace; font-size: 12.5px; margin-bottom: 20px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .card { background: var(--card); border-radius: 12px; padding: 18px; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06); }
+    .label { font-size: 13px; color: var(--muted); font-weight: 600; }
+    .value { font-size: 32px; font-weight: 700; margin-top: 6px; }
+    .danger { color: var(--danger); }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .status-banner { font-size: 13px; color: var(--muted); margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>PPE Safety Monitoring Dashboard</h1>
+        <div class="subtitle">Workplace Safety Statistics by Area • AWS API Gateway + Lambda + DynamoDB (us-east-1)</div>
+      </div>
+      <div class="controls">
+        <button class="active" data-area="zone-a">Zone A</button>
+        <button data-area="zone-b">Zone B</button>
+        <button data-area="zone-c">Zone C</button>
+      </div>
+    </header>
+
+    <div class="endpoint-bar">
+      <span id="endpoint-text">GET https://es50datc95.execute-api.us-east-1.amazonaws.com/prod/stats?area=zone-a</span>
+      <span id="source-badge">Live API</span>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="label">Processed Images</div><div class="value" id="total_images">-</div></div>
+      <div class="card"><div class="label">Violation Rate</div><div class="value danger" id="violation_rate">-</div></div>
+      <div class="card"><div class="label">Detected Persons</div><div class="value" id="total_persons">-</div></div>
+      <div class="card"><div class="label">Missing PPE (Persons)</div><div class="value danger" id="persons_without_equipment">-</div></div>
+    </div>
+
+    <div class="card">
+      <div class="label" style="margin-bottom:12px;">Safety Classification Breakdown</div>
+      <div class="grid" style="margin-bottom:0;">
+        <div><div class="label">SAFE</div><div class="value ok" id="safe">-</div></div>
+        <div><div class="label">VIOLATION</div><div class="value danger" id="violation">-</div></div>
+        <div><div class="label">REVIEW_REQUIRED</div><div class="value warn" id="review_required">-</div></div>
+        <div><div class="label">NO_PERSON_DETECTED</div><div class="value" id="no_person_detected">-</div></div>
+      </div>
+      <div class="status-banner" id="status-msg">Loading statistics from AWS API Gateway...</div>
+    </div>
+  </div>
+
+  <script>
+    const API_BASE = "https://es50datc95.execute-api.us-east-1.amazonaws.com/prod/stats";
+    const FALLBACK = {
+      "zone-a": { area: "zone-a", total_images: 2, safe: 0, violation: 2, review_required: 0, no_person_detected: 0, total_persons: 8, persons_without_equipment: 6, violation_rate: 100.0 },
+      "zone-b": { area: "zone-b", total_images: 0, safe: 0, violation: 0, review_required: 0, no_person_detected: 0, total_persons: 0, persons_without_equipment: 0, violation_rate: 0 },
+      "zone-c": { area: "zone-c", total_images: 0, safe: 0, violation: 0, review_required: 0, no_person_detected: 0, total_persons: 0, persons_without_equipment: 0, violation_rate: 0 }
+    };
+
+    function render(data, live) {
+      document.getElementById("total_images").textContent = data.total_images;
+      document.getElementById("violation_rate").textContent = data.violation_rate + "%";
+      document.getElementById("total_persons").textContent = data.total_persons;
+      document.getElementById("persons_without_equipment").textContent = data.persons_without_equipment;
+      document.getElementById("safe").textContent = data.safe;
+      document.getElementById("violation").textContent = data.violation;
+      document.getElementById("review_required").textContent = data.review_required;
+      document.getElementById("no_person_detected").textContent = data.no_person_detected;
+      document.getElementById("source-badge").textContent = live ? "Live AWS API" : "Cached Snapshot (Enable CORS for direct browser fetch)";
+    }
+
+    async function loadArea(area) {
+      const url = `${API_BASE}?area=${encodeURIComponent(area)}`;
+      document.getElementById("endpoint-text").textContent = `GET ${url}`;
+      document.getElementById("status-msg").textContent = `Fetching ${area}...`;
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        render(data, true);
+        document.getElementById("status-msg").textContent = `Updated from AWS API Gateway at ${new Date().toLocaleTimeString()}`;
+      } catch (err) {
+        render(FALLBACK[area], false);
+        document.getElementById("status-msg").textContent = `Fallback snapshot shown (${err.message}).`;
+      }
+    }
+
+    document.querySelectorAll("button[data-area]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("button[data-area]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        loadArea(btn.dataset.area);
+      });
+    });
+
+    loadArea("zone-a");
+  </script>
+</body>
+</html>
