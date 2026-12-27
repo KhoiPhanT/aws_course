@@ -1,0 +1,30 @@
+flowchart LR
+    subgraph Camera["Simulated Site Cameras (Periodic Upload)"]
+        CAM["Site Images<br/>zone-a / zone-b / zone-c<br/>(.jpg, .jpeg, .png)"]
+    end
+
+    subgraph AWS["AWS Cloud (Region: us-east-1 | Account: 6821-3367-2917 | IAM: LabRole)"]
+        S3["Amazon S3<br/>Bucket: ppe-monitoring-2026<br/>Prefix: images/zone-*/ & processed/"]
+        LAMBDA["AWS Lambda<br/>PPEImageProcessor<br/>Python 3.12 | 256 MB | 30s<br/>Role: LabRole"]
+        REK["Amazon Rekognition<br/>DetectProtectiveEquipment<br/>HEAD / FACE / HAND_COVER<br/>MinConfidence: 80%"]
+        DDB["Amazon DynamoDB<br/>Table: PPEViolations<br/>PK: area (S)<br/>SK: event_key (S)<br/>On-Demand"]
+        SNS["Amazon SNS<br/>Topic: PPE-Safety-Alerts<br/>Standard Topic"]
+        CW["Amazon CloudWatch<br/>Logs & Monitoring<br/>/aws/lambda/PPEImageProcessor"]
+        APIGW["Amazon API Gateway<br/>(Week 3 Integration)<br/>REST API Stats by Area"]
+    end
+
+    subgraph Consumers["Alerting & Dashboard"]
+        EMAIL["Safety Manager Email<br/>khoiphanthien618@gmail.com<br/>(Confirmed Subscription)"]
+        DASH["Area Statistics Dashboard<br/>(Week 3 Integration)"]
+    end
+
+    CAM -- "1. PutObject (images/zone-*/)" --> S3
+    S3 -- "2. S3 Event Trigger (ObjectCreated)" --> LAMBDA
+    LAMBDA -- "3. DetectProtectiveEquipment" --> REK
+    REK -- "4. PPE Summary & Classification" --> LAMBDA
+    LAMBDA -- "5. PutItem (All Results)" --> DDB
+    LAMBDA -- "6. Publish (If VIOLATION)" --> SNS
+    LAMBDA -. "Execution Logs" .-> CW
+    SNS -- "7. Real-Time Alert Email" --> EMAIL
+    DDB -- "Query by area (Week 3)" --> APIGW
+    APIGW -- "JSON Stats" --> DASH
