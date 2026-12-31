@@ -1,0 +1,647 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Workplace Safety Monitoring: Detecting Personal Protective Equipment (PPE) - Phase 1 IaC Template.
+  AWS Learner Lab compliant (us-east-1, reuses existing LabRole via parameter, no IAM User/Role creation).
+  Group: 24110324 & 24110260 | HCMUTE Cloud Computing HK1 2026-2027.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: PPE-Monitoring
+    Description: Project tag value for all resources.
+  OwnerTag:
+    Type: String
+    Default: 24110324-24110260
+    Description: Owner tag value (student IDs).
+  LabRoleArn:
+    Type: String
+    Description: Existing AWS Learner Lab IAM Role ARN (do not create new IAM roles).
+  BucketName:
+    Type: String
+    Description: Globally unique S3 bucket name (use a distinct suffix when testing stack deployment).
+  TableName:
+    Type: String
+    Default: PPEViolations-IaC
+    Description: DynamoDB table name for storing PPE inspection records.
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email address subscribed to SNS violation and error alerts.
+  MinConfidence:
+    Type: Number
+    Default: 80
+    MinValue: 50
+    MaxValue: 100
+    Description: Minimum confidence threshold for Rekognition DetectProtectiveEquipment.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  # 1. Amazon S3 Bucket (Private, SSE-S3 Encrypted, Block Public Access ON)
+  PPEImagesBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: S3InvokePermission
+    Properties:
+      BucketName: !Ref BucketName
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Function: !GetAtt PPEImageProcessorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: images/
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  # 2. Amazon DynamoDB Table (PK: area, SK: event_key, On-Demand)
+  PPEViolationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: area
+          AttributeType: S
+        - AttributeName: event_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: area
+          KeyType: HASH
+        - AttributeName: event_key
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  # 3. Amazon SNS Topic & Email Subscription
+  PPESafetyAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-Safety-Alerts"
+      DisplayName: PPE Alert
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  PPESafetyAlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref PPESafetyAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # 4. AWS Lambda: PPEImageProcessor (Core PPE Detection Pipeline)
+  PPEImageProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ImageProcessor"
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Ref LabRoleArn
+      MemorySize: 256
+      Timeout: 30
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PPEViolationsTable
+          SNS_TOPIC_ARN: !Ref PPESafetyAlertsTopic
+          MIN_CONFIDENCE: !Ref MinConfidence
+      Code:
+        ZipFile: |
+          import os
+          import json
+          import uuid
+          import logging
+          import urllib.parse
+          from datetime import datetime, timezone
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+          # ==========================================
+          # 1. LOGGER
+          # ==========================================
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          # ==========================================
+          # 2. ENVIRONMENT VARIABLES
+          # ==========================================
+
+          TABLE_NAME = os.environ["TABLE_NAME"]
+          SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
+          MIN_CONFIDENCE = float(
+              os.environ.get("MIN_CONFIDENCE", "80")
+          )
+
+          # ==========================================
+          # 3. AWS CLIENTS
+          # ==========================================
+
+          rekognition = boto3.client("rekognition")
+          dynamodb = boto3.resource("dynamodb")
+          sns = boto3.client("sns")
+
+          table = dynamodb.Table(TABLE_NAME)
+
+
+          # ==========================================
+          # 4. CLASSIFY PPE RESULT
+          # ==========================================
+
+          def classify_result(response):
+
+              summary = response.get("Summary", {})
+
+              with_equipment = summary.get(
+                  "PersonsWithRequiredEquipment", []
+              )
+
+              without_equipment = summary.get(
+                  "PersonsWithoutRequiredEquipment", []
+              )
+
+              indeterminate = summary.get(
+                  "PersonsIndeterminate", []
+              )
+
+              people = response.get("Persons", [])
+
+              if len(people) == 0:
+                  status = "NO_PERSON_DETECTED"
+
+              elif len(without_equipment) > 0:
+                  status = "VIOLATION"
+
+              elif len(indeterminate) > 0:
+                  status = "REVIEW_REQUIRED"
+
+              elif len(with_equipment) == len(people):
+                  status = "SAFE"
+
+              else:
+                  status = "REVIEW_REQUIRED"
+
+              return {
+                  "status": status,
+                  "persons_with_equipment": len(with_equipment),
+                  "persons_without_equipment": len(without_equipment),
+                  "persons_indeterminate": len(indeterminate),
+                  "person_count": len(people)
+              }
+
+
+          # ==========================================
+          # 5. PROCESS ONE IMAGE
+          # ==========================================
+
+          def process_image(bucket, key):
+
+              logger.info(
+                  "Processing image: s3://%s/%s",
+                  bucket,
+                  key
+              )
+
+              # Extract area from S3 key
+              parts = key.split("/")
+
+              if len(parts) < 3:
+                  area = "unknown"
+              else:
+                  area = parts[1]
+
+              # Call Rekognition
+              response = rekognition.detect_protective_equipment(
+                  Image={
+                      "S3Object": {
+                          "Bucket": bucket,
+                          "Name": key
+                      }
+                  },
+                  SummarizationAttributes={
+                      "MinConfidence": MIN_CONFIDENCE,
+                      "RequiredEquipmentTypes": [
+                          "FACE_COVER",
+                          "HAND_COVER",
+                          "HEAD_COVER"
+                      ]
+                  }
+              )
+
+              # Classify result
+              classification = classify_result(response)
+
+              now = datetime.now(timezone.utc)
+
+              timestamp = now.isoformat()
+
+              violation_id = str(uuid.uuid4())
+
+              event_key = (
+                  timestamp + "#" + violation_id
+              )
+
+              result = {
+                  "area": area,
+                  "event_key": event_key,
+                  "violation_id": violation_id,
+                  "timestamp": timestamp,
+                  "image_bucket": bucket,
+                  "image_key": key,
+                  "status": classification["status"],
+                  "person_count": classification["person_count"],
+                  "persons_with_equipment": (
+                      classification["persons_with_equipment"]
+                  ),
+                  "persons_without_equipment": (
+                      classification["persons_without_equipment"]
+                  ),
+                  "persons_indeterminate": (
+                      classification["persons_indeterminate"]
+                  ),
+                  "rekognition_model_version": (
+                      response.get("ProtectiveEquipmentModelVersion", "unknown")
+                  )
+              }
+
+              # Save to DynamoDB
+              table.put_item(
+                  Item=result
+              )
+
+              logger.info(
+                  "DynamoDB saved: %s",
+                  json.dumps(result)
+              )
+
+              # Send SNS only for confirmed violations
+              if classification["status"] == "VIOLATION":
+
+                  message = {
+                      "project": "PPE-Monitoring",
+                      "alert": "PPE SAFETY VIOLATION",
+                      "area": area,
+                      "image": key,
+                      "timestamp": timestamp,
+                      "result": classification
+                  }
+
+                  sns.publish(
+                      TopicArn=SNS_TOPIC_ARN,
+                      Subject="PPE Safety Violation Alert",
+                      Message=json.dumps(
+                          message,
+                          ensure_ascii=False,
+                          indent=2
+                      )
+                  )
+
+                  logger.warning(
+                      "SNS alert sent for area: %s",
+                      area
+                  )
+
+              return result
+
+
+          # ==========================================
+          # 6. LAMBDA HANDLER
+          # ==========================================
+
+          def lambda_handler(event, context):
+
+              logger.info(
+                  "Received event: %s",
+                  json.dumps(event)
+              )
+
+              results = []
+
+              for record in event.get("Records", []):
+
+                  if record.get("eventSource") != "aws:s3":
+                      continue
+
+                  bucket = record["s3"]["bucket"]["name"]
+
+                  key = urllib.parse.unquote_plus(
+                      record["s3"]["object"]["key"]
+                  )
+
+                  # Only process images in images/
+                  if not key.startswith("images/"):
+                      logger.info(
+                          "Skipped non-image prefix: %s",
+                          key
+                      )
+                      continue
+
+                  # Only process JPG and PNG
+                  if not key.lower().endswith(
+                      (".jpg", ".jpeg", ".png")
+                  ):
+                      logger.info(
+                          "Skipped unsupported file: %s",
+                          key
+                      )
+                      continue
+
+                  try:
+
+                      result = process_image(bucket, key)
+
+                      results.append(result)
+
+                  except ClientError as error:
+
+                      logger.exception(
+                          "AWS service error for %s",
+                          key
+                      )
+
+                      raise error
+
+                  except Exception:
+
+                      logger.exception(
+                          "Unexpected processing error for %s",
+                          key
+                      )
+
+                      raise
+
+              return {
+                  "statusCode": 200,
+                  "body": json.dumps(
+                      results,
+                      ensure_ascii=False
+                  )
+              }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  S3InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PPEImageProcessorFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
+
+  # 5. AWS Lambda: PPEStatsAPI (Area Statistics Query API)
+  PPEStatsAPIFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-StatsAPI"
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Ref LabRoleArn
+      MemorySize: 128
+      Timeout: 15
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PPEViolationsTable
+      Code:
+        ZipFile: |
+          import os
+          import json
+          import boto3
+          from boto3.dynamodb.conditions import Key
+
+          dynamodb = boto3.resource("dynamodb")
+          table = dynamodb.Table(os.environ["TABLE_NAME"])
+
+          VALID_AREAS = ["zone-a", "zone-b", "zone-c"]
+
+
+          def get_items(area):
+              params = {
+                  "KeyConditionExpression": Key("area").eq(area)
+              }
+
+              items = []
+
+              while True:
+                  response = table.query(**params)
+                  items.extend(response.get("Items", []))
+
+                  if "LastEvaluatedKey" not in response:
+                      break
+
+                  params["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+
+              return items
+
+
+          def make_response(status_code, data):
+              return {
+                  "statusCode": status_code,
+                  "headers": {
+                      "Content-Type": "application/json"
+                  },
+                  "body": json.dumps(data)
+              }
+
+
+          def lambda_handler(event, context):
+
+              params = event.get("queryStringParameters") or {}
+              area = params.get("area", "zone-a")
+
+              if area not in VALID_AREAS:
+                  return make_response(400, {
+                      "error": "Invalid area"
+                  })
+
+              items = get_items(area)
+
+              stats = {
+                  "area": area,
+                  "total_images": len(items),
+                  "safe": 0,
+                  "violation": 0,
+                  "review_required": 0,
+                  "no_person_detected": 0,
+                  "total_persons": 0,
+                  "persons_without_equipment": 0
+              }
+
+              status_map = {
+                  "SAFE": "safe",
+                  "VIOLATION": "violation",
+                  "REVIEW_REQUIRED": "review_required",
+                  "NO_PERSON_DETECTED": "no_person_detected"
+              }
+
+              for item in items:
+
+                  status = item.get("status")
+
+                  if status in status_map:
+                      stats[status_map[status]] += 1
+
+                  stats["total_persons"] += int(
+                      item.get("person_count", 0)
+                  )
+
+                  stats["persons_without_equipment"] += int(
+                      item.get("persons_without_equipment", 0)
+                  )
+
+              if stats["total_images"] > 0:
+                  stats["violation_rate"] = round(
+                      stats["violation"] / stats["total_images"] * 100,
+                      2
+                  )
+              else:
+                  stats["violation_rate"] = 0
+
+              print(json.dumps(stats))
+
+              return make_response(200, stats)
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  # 6. Amazon API Gateway: REST API (/stats GET -> PPEStatsAPI)
+  PPEMonitoringAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-API"
+      Description: PPE monitoring statistics REST API
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  StatsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref PPEMonitoringAPI
+      ParentId: !GetAtt PPEMonitoringAPI.RootResourceId
+      PathPart: stats
+
+  StatsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref PPEMonitoringAPI
+      ResourceId: !Ref StatsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PPEStatsAPIFunction.Arn}/invocations"
+
+  APIGatewayInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PPEStatsAPIFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${PPEMonitoringAPI}/*/GET/stats"
+
+  APIDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: StatsGetMethod
+    Properties:
+      RestApiId: !Ref PPEMonitoringAPI
+
+  ProdStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      StageName: prod
+      RestApiId: !Ref PPEMonitoringAPI
+      DeploymentId: !Ref APIDeployment
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  # 7. CloudWatch Log Groups (7-day retention) & Lambda Error Alarm
+  ImageProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${PPEImageProcessorFunction}"
+      RetentionInDays: 7
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  StatsAPILogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${PPEStatsAPIFunction}"
+      RetentionInDays: 7
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerTag
+
+  ImageProcessorErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-ImageProcessor-Errors"
+      AlarmDescription: Triggers when PPEImageProcessor records >= 1 Lambda error in 5 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref PPEImageProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref PPESafetyAlertsTopic
+
+Outputs:
+  S3BucketName:
+    Value: !Ref PPEImagesBucket
+  DynamoDBTableName:
+    Value: !Ref PPEViolationsTable
+  SNSTopicArn:
+    Value: !Ref PPESafetyAlertsTopic
+  StatsAPIEndpoint:
+    Description: Deployed REST API Invoke URL for area statistics
+    Value: !Sub "https://${PPEMonitoringAPI}.execute-api.${AWS::Region}.amazonaws.com/prod/stats?area=zone-a"
